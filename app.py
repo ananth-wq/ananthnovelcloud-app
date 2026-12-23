@@ -4,6 +4,7 @@ from collections import Counter
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
+from pypdf import PdfReader
 from wordcloud import STOPWORDS, WordCloud
 
 st.set_page_config(page_title="NovelCloud", layout="wide")
@@ -17,12 +18,37 @@ colormap = st.sidebar.selectbox(
 )
 extra_stopwords = st.sidebar.text_input("Exclude extra words (comma-separated)", "")
 
-uploaded_file = st.file_uploader("Upload a plain-text file (.txt)", type=["txt"])
+
+def extract_pdf_text(uploaded_pdf) -> str:
+    reader = PdfReader(uploaded_pdf)
+    pages_text = []
+    for page in reader.pages:
+        page_content = page.extract_text()
+        if page_content:
+            pages_text.append(page_content)
+    return "\n".join(pages_text)
+
+
+uploaded_file = st.file_uploader(
+    "Upload a book or document (.txt or .pdf)",
+    type=["txt", "pdf"],
+)
 pasted_text = st.text_area("Or paste text directly", height=180)
 
 source_text = ""
 if uploaded_file is not None:
-    source_text = uploaded_file.read().decode("utf-8", errors="ignore")
+    if uploaded_file.name.lower().endswith(".pdf"):
+        try:
+            source_text = extract_pdf_text(uploaded_file)
+            if not source_text.strip():
+                st.warning(
+                    "No extractable text was found in this PDF. "
+                    "It may be a scanned/image-based PDF."
+                )
+        except Exception as exc:
+            st.error(f"Could not read PDF: {exc}")
+    else:
+        source_text = uploaded_file.read().decode("utf-8", errors="ignore")
 elif pasted_text.strip():
     source_text = pasted_text
 
@@ -59,4 +85,4 @@ if source_text.strip():
     st.subheader("Top 15 Words")
     st.dataframe(top_counts, use_container_width=True)
 else:
-    st.info("Upload a .txt file or paste text above to generate a word cloud.")
+    st.info("Upload a .txt or .pdf file, or paste text above to generate a word cloud.")
