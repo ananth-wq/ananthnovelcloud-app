@@ -1,3 +1,4 @@
+import io
 import re
 from collections import Counter
 from pathlib import Path
@@ -5,6 +6,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 from pypdf import PdfReader
 from wordcloud import STOPWORDS, WordCloud
@@ -15,15 +17,40 @@ st.title("NovelCloud: Book Word Cloud Generator")
 REPO_ROOT = Path(__file__).resolve().parent
 SUPPORTED_EXTENSIONS = {".txt", ".pdf"}
 
+ONLINE_BOOKS: dict[str, str] = {
+    "IGNCA ASI 84987 (Online PDF)": "https://ignca.gov.in/Asi_data/84987.pdf",
+}
 
-def extract_pdf_text(pdf_source) -> str:
-    reader = PdfReader(pdf_source)
+REQUEST_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/pdf,*/*",
+}
+
+
+def extract_pdf_text_from_stream(pdf_stream) -> str:
+    reader = PdfReader(pdf_stream)
     pages_text = []
     for page in reader.pages:
         page_content = page.extract_text()
         if page_content:
             pages_text.append(page_content)
     return "\n".join(pages_text)
+
+
+@st.cache_data(show_spinner="Downloading and reading online PDF...", ttl=86400)
+def fetch_and_extract_pdf_url(url: str) -> str:
+    response = requests.get(url, headers=REQUEST_HEADERS, timeout=30)
+    response.raise_for_status()
+    return extract_pdf_text_from_stream(io.BytesIO(response.content))
+
+
+@st.cache_data(show_spinner="Reading local PDF...", ttl=86400)
+def extract_local_pdf_cached(file_path_str: str, mtime_ns: int) -> str:
+    _ = mtime_ns
+    return extract_pdf_text_from_stream(file_path_str)
 
 
 def list_repo_folders(root: Path) -> list[str]:
@@ -77,6 +104,7 @@ input_mode = st.sidebar.radio(
 uploaded_file = None
 pasted_text = ""
 selected_repo_file: Path | None = None
+selected_online_url: str | None = None
 
 if input_mode == "Upload / Paste":
     uploaded_file = st.sidebar.file_uploader(
@@ -94,6 +122,10 @@ else:
     )
     folder_path = resolve_safe_folder(REPO_ROOT, selected_folder)
 
+    book_options: dict[str, tuple[str, object]] = {}
+    for label, url in ONLINE_BOOKS.items():
+        book_options[label] = ("url", url)
+
     if folder_path is None or not folder_path.exists():
         st.sidebar.error("Selected folder is invalid or does not exist.")
     else:
@@ -104,13 +136,22 @@ else:
             for p in iterator
             if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
         )
+        for p in files:
+            rel_label = f"[Repo] {p.relative_to(folder_path).as_posix()}"
+            book_options[rel_label] = ("file", p)
 
-        if not files:
-            st.sidebar.info("No .txt or .pdf files found in this folder.")
-        else:
-            file_labels = [p.relative_to(folder_path).as_posix() for p in files]
-            choice = st.sidebar.selectbox("Choose a file from folder", file_labels)
-            selected_repo_file = files[file_labels.index(choice)]
+    if not book_options:
+        st.sidebar.info("No .txt or .pdf files found in this folder.")
+    else:
+        choice = st.sidebar.selectbox(
+            "Choose a book / file",
+            list(book_options.keys()),
+        )
+        kind, payload = book_options[choice]
+        if kind == "url":
+            selected_online_url = str(payload)
+        elif kind == "file":
+            selected_repo_file = payload  # type: ignore[assignment]
 
 st.sidebar.header("Word Cloud Settings")
 shape = st.sidebar.selectbox(
@@ -159,7 +200,7 @@ if input_mode == "Upload / Paste":
     if uploaded_file is not None:
         if uploaded_file.name.lower().endswith(".pdf"):
             try:
-                source_text = extract_pdf_text(uploaded_file)
+                source_text = extract_pdf_text_from_stream(uploaded_file)
                 if not source_text.strip():
                     st.warning(
                         "No extractable text was found in this PDF. "
@@ -171,10 +212,23 @@ if input_mode == "Upload / Paste":
             source_text = uploaded_file.read().decode("utf-8", errors="ignore")
     elif pasted_text.strip():
         source_text = pasted_text
+elif selected_online_url is not None:
+    try:
+        source_text = fetch_and_extract_pdf_url(selected_online_url)
+        if not source_text.strip():
+            st.warning(
+                "Downloaded the PDF, but no extractable text was found. "
+                "It may be a scanned/image-based PDF."
+            )
+    except requests.RequestException as exc:
+        st.error(f"Failed to download online PDF: {exc}")
+    except Exception as exc:
+        st.error(f"Could not parse online PDF: {exc}")
 elif selected_repo_file is not None:
     if selected_repo_file.suffix.lower() == ".pdf":
         try:
-            source_text = extract_pdf_text(str(selected_repo_file))
+            mtime_ns = selected_repo_file.stat().st_mtime_ns
+            source_text = extract_local_pdf_cached(str(selected_repo_file), mtime_ns)
             if not source_text.strip():
                 st.warning(
                     "No extractable text was found in this PDF. "
@@ -242,6 +296,6 @@ if source_text.strip():
         st.dataframe(top_counts, use_container_width=True)
 else:
     st.info(
-        "Choose an input mode in the sidebar to upload/paste text or pick a "
-        ".txt / .pdf file from a repository folder."
+        "Choose an input mode in the sidebar to upload/paste text or pick an "
+        "online or repository book."
     )
