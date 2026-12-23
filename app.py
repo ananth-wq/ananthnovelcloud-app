@@ -1,7 +1,6 @@
 import io
 import re
 from collections import Counter
-from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,9 +12,6 @@ from wordcloud import STOPWORDS, WordCloud
 
 st.set_page_config(page_title="NovelCloud", layout="wide")
 st.title("NovelCloud: Book Word Cloud Generator")
-
-REPO_ROOT = Path(__file__).resolve().parent
-SUPPORTED_EXTENSIONS = {".txt", ".pdf"}
 
 ONLINE_BOOKS: dict[str, str] = {
     "IGNCA ASI 84987 (Online PDF)": "https://ignca.gov.in/Asi_data/84987.pdf",
@@ -47,28 +43,6 @@ def fetch_and_extract_pdf_url(url: str) -> str:
     return extract_pdf_text_from_stream(io.BytesIO(response.content))
 
 
-@st.cache_data(show_spinner="Reading local PDF...", ttl=86400)
-def extract_local_pdf_cached(file_path_str: str, mtime_ns: int) -> str:
-    _ = mtime_ns
-    return extract_pdf_text_from_stream(file_path_str)
-
-
-def list_repo_folders(root: Path) -> list[str]:
-    folders = ["."]
-    for p in sorted(root.rglob("*")):
-        if p.is_dir() and not any(part.startswith(".") for part in p.parts):
-            rel = p.relative_to(root).as_posix()
-            folders.append(rel)
-    return folders
-
-
-def resolve_safe_folder(root: Path, folder_rel: str) -> Path | None:
-    target = (root / folder_rel).resolve()
-    if target == root or target.is_relative_to(root):
-        return target
-    return None
-
-
 def build_shape_mask(shape: str, width: int, height: int) -> np.ndarray | None:
     """Return a WordCloud mask (255 = excluded/background, 0 = drawable)."""
     if shape == "rectangle":
@@ -98,60 +72,25 @@ def build_shape_mask(shape: str, width: int, height: int) -> np.ndarray | None:
 st.sidebar.header("Source Input")
 input_mode = st.sidebar.radio(
     "Input source",
-    ["Upload / Paste", "Repository Folder"],
+    ["Online Books", "Upload / Paste"],
 )
 
 uploaded_file = None
 pasted_text = ""
-selected_repo_file: Path | None = None
 selected_online_url: str | None = None
 
-if input_mode == "Upload / Paste":
+if input_mode == "Online Books":
+    choice = st.sidebar.selectbox(
+        "Choose a book",
+        list(ONLINE_BOOKS.keys()),
+    )
+    selected_online_url = ONLINE_BOOKS[choice]
+else:
     uploaded_file = st.sidebar.file_uploader(
         "Upload a book or document (.txt or .pdf)",
         type=["txt", "pdf"],
     )
     pasted_text = st.sidebar.text_area("Or paste text directly", height=160)
-else:
-    folders = list_repo_folders(REPO_ROOT)
-    default_idx = folders.index("texts") if "texts" in folders else 0
-    selected_folder = st.sidebar.selectbox(
-        "Repo folder",
-        folders,
-        index=default_idx,
-    )
-    folder_path = resolve_safe_folder(REPO_ROOT, selected_folder)
-
-    book_options: dict[str, tuple[str, object]] = {}
-    for label, url in ONLINE_BOOKS.items():
-        book_options[label] = ("url", url)
-
-    if folder_path is None or not folder_path.exists():
-        st.sidebar.error("Selected folder is invalid or does not exist.")
-    else:
-        recursive = st.sidebar.checkbox("Include subfolders", value=False)
-        iterator = folder_path.rglob("*") if recursive else folder_path.iterdir()
-        files = sorted(
-            p
-            for p in iterator
-            if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
-        )
-        for p in files:
-            rel_label = f"[Repo] {p.relative_to(folder_path).as_posix()}"
-            book_options[rel_label] = ("file", p)
-
-    if not book_options:
-        st.sidebar.info("No .txt or .pdf files found in this folder.")
-    else:
-        choice = st.sidebar.selectbox(
-            "Choose a book / file",
-            list(book_options.keys()),
-        )
-        kind, payload = book_options[choice]
-        if kind == "url":
-            selected_online_url = str(payload)
-        elif kind == "file":
-            selected_repo_file = payload  # type: ignore[assignment]
 
 st.sidebar.header("Word Cloud Settings")
 shape = st.sidebar.selectbox(
@@ -196,23 +135,7 @@ width, height = (int(dim) for dim in size_part.split("x"))
 
 # Resolve source text
 source_text = ""
-if input_mode == "Upload / Paste":
-    if uploaded_file is not None:
-        if uploaded_file.name.lower().endswith(".pdf"):
-            try:
-                source_text = extract_pdf_text_from_stream(uploaded_file)
-                if not source_text.strip():
-                    st.warning(
-                        "No extractable text was found in this PDF. "
-                        "It may be a scanned/image-based PDF."
-                    )
-            except Exception as exc:
-                st.error(f"Could not read PDF: {exc}")
-        else:
-            source_text = uploaded_file.read().decode("utf-8", errors="ignore")
-    elif pasted_text.strip():
-        source_text = pasted_text
-elif selected_online_url is not None:
+if input_mode == "Online Books" and selected_online_url is not None:
     try:
         source_text = fetch_and_extract_pdf_url(selected_online_url)
         if not source_text.strip():
@@ -224,11 +147,10 @@ elif selected_online_url is not None:
         st.error(f"Failed to download online PDF: {exc}")
     except Exception as exc:
         st.error(f"Could not parse online PDF: {exc}")
-elif selected_repo_file is not None:
-    if selected_repo_file.suffix.lower() == ".pdf":
+elif uploaded_file is not None:
+    if uploaded_file.name.lower().endswith(".pdf"):
         try:
-            mtime_ns = selected_repo_file.stat().st_mtime_ns
-            source_text = extract_local_pdf_cached(str(selected_repo_file), mtime_ns)
+            source_text = extract_pdf_text_from_stream(uploaded_file)
             if not source_text.strip():
                 st.warning(
                     "No extractable text was found in this PDF. "
@@ -237,7 +159,9 @@ elif selected_repo_file is not None:
         except Exception as exc:
             st.error(f"Could not read PDF: {exc}")
     else:
-        source_text = selected_repo_file.read_text(encoding="utf-8", errors="ignore")
+        source_text = uploaded_file.read().decode("utf-8", errors="ignore")
+elif pasted_text.strip():
+    source_text = pasted_text
 
 if source_text.strip():
     stopwords = set(STOPWORDS)
@@ -296,6 +220,6 @@ if source_text.strip():
         st.dataframe(top_counts, use_container_width=True)
 else:
     st.info(
-        "Choose an input mode in the sidebar to upload/paste text or pick an "
-        "online or repository book."
+        "Choose an online book or upload/paste text in the sidebar to generate "
+        "a word cloud."
     )
